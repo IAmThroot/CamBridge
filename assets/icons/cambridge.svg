@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <title>CamBridge</title>
+  <defs>
+    <linearGradient id="tile" x2="0" y2="1">
+      <stop stop-color="#243a68"/>
+      <stop offset="1" stop-color="#0d162e"/>
+    </linearGradient>
+    <linearGradient id="bridge" x2="0" y2="1">
+      <stop stop-color="#a3fbf3"/>
+      <stop offset="1" stop-color="#58b7ff"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#tile)"/>
+  <rect x="9.5" y="9.5" width="237" height="237" rx="54.5" fill="none" stroke="#96bdff" stroke-opacity=".42" stroke-width="3"/>
+  <g fill="none" stroke="url(#bridge)" stroke-width="12" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M49 161c17 0 22-9 29-26 11-29 26-46 50-46s39 17 50 46c7 17 12 26 29 26"/>
+    <path d="M49 161h158m-138 0v20m118-20v20"/>
+    <circle cx="128" cy="127" r="16"/>
+  </g>
+</svg>

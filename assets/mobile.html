@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#090b10">
+<title>CamBridge</title>
+<link rel="icon" type="image/svg+xml" href="/icon.svg">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body data-state="idle" data-orient="landscape">
+  <header class="brand">
+    <img class="brand-icon" src="/icon.svg" alt="" width="28" height="28">
+    <div class="brand-text">
+      <span class="brand-title">CamBridge</span>
+      <a class="brand-sub" href="https://github.com/IAmThroot/CamBridge" target="_blank" rel="noopener noreferrer">a project by iamthroot</a>
+    </div>
+  </header>
+
+  <main class="stage">
+    <div class="frame">
+      <video id="preview" playsinline muted autoplay></video>
+      <span class="badge" id="state">Ready</span>
+      <span class="stats" id="stats"></span>
+    </div>
+  </main>
+
+  <section class="dock" aria-label="Controls">
+    <div class="row">
+      <div class="seg" role="group" aria-label="Orientation">
+        <button id="o-landscape" type="button" class="on">Landscape</button>
+        <button id="o-portrait" type="button">Portrait</button>
+      </div>
+      <div class="seg" role="group" aria-label="Resolution">
+        <button id="r720" type="button" class="on">720p</button>
+        <button id="r1080" type="button">1080p</button>
+      </div>
+    </div>
+    <div class="row">
+      <button id="flip" type="button" class="ghost">Flip camera</button>
+      <select id="bitrate" aria-label="Quality">
+        <option value="2000000">Low · 2 Mbit/s</option>
+        <option value="4000000" selected>Balanced · 4 Mbit/s</option>
+        <option value="6000000">High · 6 Mbit/s</option>
+        <option value="8000000">Max · 8 Mbit/s</option>
+      </select>
+    </div>
+    <button id="go" type="button" class="go">Start streaming</button>
+    <p class="note">Video only. Your PC's microphone is used for audio.</p>
+  </section>
+
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,62 @@
+[package]
+name = "cambridge"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Turn any phone into a low-latency HD webcam via a zero-install web client"
+license = "GPL-3.0-only"
+
+[dependencies]
+# error handling / logging
+anyhow = "1"
+thiserror = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# async runtime + HTTPS/WebSocket signalling server
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
+tokio-util = "0.7"
+axum = { version = "0.7", features = ["ws"] }
+axum-server = { version = "0.7", features = ["tls-rustls"] }
+rustls = "0.23"
+rcgen = "0.13"
+local-ip-address = "0.6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+bytes = "1"
+dirs = "5"
+
+# WebRTC + H.264 decoding (OpenH264 is compiled from source: no system FFmpeg needed)
+webrtc = "0.11"
+openh264 = "0.6"
+
+# desktop GUI, screenshots, QR code
+eframe = "0.29"
+png = "0.17"
+qrcode = { version = "0.14", default-features = false }
+
+# Linux-only virtual webcam output (v4l2loopback) and StatusNotifierItem tray
+[target.'cfg(target_os = "linux")'.dependencies]
+v4l = "0.14"
+libc = "0.2"
+ksni = "0.2"
+
+# Windows-only system tray icon and window handle lookup
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
+tray-icon = "0.19"
+
+[build-dependencies]
+cc = "1"
+winresource = "0.1"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
