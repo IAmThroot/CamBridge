@@ -5,7 +5,6 @@
 //!        --bounded std channel--> media thread (OpenH264 decode)
 //!        --> RGBA preview (watch channel -> egui) + YUYV (-> /dev/videoN)
 
-use std::fs::File;
 use std::io::BufWriter;
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -117,15 +116,27 @@ pub struct PeerFactory {
     frames: SyncSender<VideoUnit>,
     next_generation: std::sync::atomic::AtomicU64,
     h: BackendHandles,
+    shutdown: CancellationToken,
+    /// Last-built `API` keyed by the LAN IP it was configured for. Building a
+    /// MediaEngine/interceptor registry per offer is wasteful; the only
+    /// per-IP part is the NAT-1:1 candidate address.
+    api_cache: std::sync::Mutex<Option<(IpAddr, Arc<API>)>>,
 }
 
 impl PeerFactory {
-    pub fn new(lan_ip: IpAddr, frames: SyncSender<VideoUnit>, h: BackendHandles) -> Arc<Self> {
+    pub fn new(
+        lan_ip: IpAddr,
+        frames: SyncSender<VideoUnit>,
+        h: BackendHandles,
+        shutdown: CancellationToken,
+    ) -> Arc<Self> {
         Arc::new(Self {
             lan_ip: std::sync::RwLock::new(lan_ip),
             frames,
             next_generation: Default::default(),
             h,
+            shutdown,
+            api_cache: std::sync::Mutex::new(None),
         })
     }
 
@@ -133,7 +144,17 @@ impl PeerFactory {
         *self.lan_ip.write().unwrap_or_else(|e| e.into_inner()) = lan_ip;
     }
 
-    fn build_api(&self) -> Result<API> {
+    fn build_api(&self) -> Result<Arc<API>> {
+        let lan_ip = *self.lan_ip.read().unwrap_or_else(|e| e.into_inner());
+        {
+            let cache = self.api_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((cached_ip, api)) = &*cache {
+                if *cached_ip == lan_ip {
+                    return Ok(Arc::clone(api));
+                }
+            }
+        }
+
         let mut media = MediaEngine::default();
 
         let video_feedback = vec![
@@ -171,7 +192,6 @@ impl PeerFactory {
         let registry = register_default_interceptors(Registry::new(), &mut media)
             .context("register interceptors")?;
 
-        let lan_ip = *self.lan_ip.read().unwrap_or_else(|e| e.into_inner());
         let mut settings = SettingEngine::default();
         settings.set_nat_1to1_ips(vec![lan_ip.to_string()], RTCIceCandidateType::Host);
         settings.set_network_types(vec![NetworkType::Udp4]);
@@ -179,11 +199,16 @@ impl PeerFactory {
             EphemeralUDP::new(UDP_PORT_MIN, UDP_PORT_MAX).context("invalid UDP port range")?,
         ));
 
-        Ok(APIBuilder::new()
-            .with_media_engine(media)
-            .with_interceptor_registry(registry)
-            .with_setting_engine(settings)
-            .build())
+        let api = Arc::new(
+            APIBuilder::new()
+                .with_media_engine(media)
+                .with_interceptor_registry(registry)
+                .with_setting_engine(settings)
+                .build(),
+        );
+        *self.api_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((lan_ip, Arc::clone(&api)));
+        Ok(api)
     }
 
     pub fn activate(&self, peer: &Peer) -> bool {
@@ -244,9 +269,11 @@ impl PeerFactory {
                     RTCPeerConnectionState::Connected => {
                         this.set_status(generation, Status::Connected)
                     }
-                    RTCPeerConnectionState::Disconnected
-                    | RTCPeerConnectionState::Failed
-                    | RTCPeerConnectionState::Closed => {
+                    // `Disconnected` is transient in WebRTC (ICE may recover on
+                    // its own); only terminal states reset the UI status. If
+                    // frames stop arriving, the pipeline's stale-frame path
+                    // downgrades Streaming -> Connected on its own.
+                    RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed => {
                         this.set_status(generation, Status::WaitingForPhone)
                     }
                     _ => {}
@@ -284,7 +311,12 @@ impl PeerFactory {
             pc.set_local_description(answer)
                 .await
                 .context("set local description")?;
-            let _ = tokio::time::timeout(Duration::from_secs(5), gathered.recv()).await;
+            if tokio::time::timeout(Duration::from_secs(5), gathered.recv())
+                .await
+                .is_err()
+            {
+                warn!("ICE gathering did not complete within 5s; the answer may be missing candidates");
+            }
             let local = pc
                 .local_description()
                 .await
@@ -322,6 +354,11 @@ async fn video_loop(
     // Retry while waiting for video. Healthy streams only need PLIs when loss is detected.
     let status = Arc::clone(&this.h.status);
     let recovery = Arc::new(tokio::sync::Notify::new());
+    // A PLI's sender SSRC should be our own; derive a stable non-zero value
+    // from the media SSRC instead of sending the nonstandard 0.
+    let sender_ssrc = (media_ssrc ^ 0x9e37_79b9).max(1);
+    let pli_pc = pc.clone();
+    let pli_shutdown = this.shutdown.clone();
     let pli_task = tokio::spawn({
         let recovery = Arc::clone(&recovery);
         let counters = Arc::clone(&counters);
@@ -331,6 +368,7 @@ async fn video_loop(
             let mut last_request: Option<Instant> = None;
             loop {
                 tokio::select! {
+                    _ = pli_shutdown.cancelled() => break,
                     _ = tick.tick() => {},
                     _ = recovery.notified() => {},
                 }
@@ -344,11 +382,15 @@ async fn video_loop(
                 if active != generation {
                     continue;
                 }
+                // `want_keyframe` is re-stored by the receive loop after every
+                // packet processed while recovery is outstanding, so a lost or
+                // ignored PLI is retried on a later tick until a complete IDR
+                // clears the assembler's recovery state.
                 let wanted = counters.want_keyframe.swap(false, Ordering::SeqCst);
                 if wanted || *status.borrow() == Status::Connected {
-                    let Some(pc) = pc.upgrade() else { break };
+                    let Some(pc) = pli_pc.upgrade() else { break };
                     let pli = PictureLossIndication {
-                        sender_ssrc: 0,
+                        sender_ssrc,
                         media_ssrc,
                     };
                     last_request = Some(Instant::now());
@@ -364,15 +406,34 @@ async fn video_loop(
     let mut assembler = Assembler::default();
     let read = track.read_rtp();
     tokio::pin!(read);
+    let mut last_pc_check = Instant::now();
     'receive: loop {
-        // Keep the pending read alive if a reorder deadline expires first.
-        let incoming = if let Some(deadline) = reorder.deadline() {
-            tokio::select! {
-                result = &mut read => Some(result),
-                _ = tokio::time::sleep_until(deadline.into()) => None,
+        // Periodically abandon a dead peer even when no packets are arriving:
+        // without this a silently failed connection would leave this task (and
+        // the PLI task) waiting on `read_rtp()` forever.
+        if last_pc_check.elapsed() >= Duration::from_secs(1) {
+            last_pc_check = Instant::now();
+            match pc.upgrade() {
+                Some(pc)
+                    if matches!(
+                        pc.connection_state(),
+                        RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed
+                    ) =>
+                {
+                    break 'receive;
+                }
+                Some(_) => {}
+                None => break 'receive,
             }
-        } else {
-            Some((&mut read).await)
+        }
+        // Keep the pending read alive if a reorder deadline expires first, and
+        // wake at least once a second for the peer-state check above.
+        let wake = Instant::now() + Duration::from_secs(1);
+        let deadline = reorder.deadline().map(|d| d.min(wake)).unwrap_or(wake);
+        let incoming = tokio::select! {
+            _ = this.shutdown.cancelled() => break 'receive,
+            result = &mut read => Some(result),
+            _ = tokio::time::sleep_until(deadline.into()) => None,
         };
         let now = Instant::now();
         if let Some(result) = incoming {
@@ -435,25 +496,39 @@ pub fn spawn_pipeline(
     thread::Builder::new()
         .name("cambridge-media".to_owned())
         .spawn(move || {
-            // A panic in the decode/convert/V4L2 code must not take the whole app (or the
-            // phone connection) down: log it, release the camera device and start over.
+            // A panic (or a fatal-looking error such as decoder init) in the
+            // decode/convert/V4L2 code must not take the whole app (or the
+            // phone connection) down: log it, release the camera device and
+            // start over. Only *consecutive quick* failures exhaust the
+            // restart budget — a run that stayed up for a minute proves the
+            // pipeline can work, so its budget resets.
             let mut restarts = 0u32;
             loop {
+                let started = Instant::now();
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     run_pipeline(&rx, &h, &shutdown)
                 }));
+                if shutdown.is_cancelled() {
+                    break;
+                }
+                if started.elapsed() >= Duration::from_secs(60) {
+                    restarts = 0;
+                }
                 match outcome {
                     Ok(Ok(())) => break,
                     Ok(Err(e)) => {
-                        warn!("media pipeline stopped: {e:#}");
-                        h.fatal.send_replace(Some(format!("{e:#}")));
-                        h.request_repaint();
-                        break;
+                        restarts += 1;
+                        warn!("media pipeline stopped (restart {restarts}): {e:#}");
+                        if restarts > 5 {
+                            h.fatal.send_replace(Some(format!("{e:#}")));
+                            h.request_repaint();
+                            break;
+                        }
                     }
                     Err(_) => {
                         restarts += 1;
                         warn!("media pipeline panicked (restart {restarts}); details are in crash.log");
-                        if restarts > 5 || shutdown.is_cancelled() {
+                        if restarts > 5 {
                             h.fatal.send_replace(Some(
                                 "The media pipeline crashed repeatedly. See crash.log in the CamBridge config folder."
                                     .to_owned(),
@@ -461,11 +536,11 @@ pub fn spawn_pipeline(
                             h.request_repaint();
                             break;
                         }
-                        h.output.send_replace(OutputStatus::Idle);
-                        h.request_repaint();
-                        thread::sleep(Duration::from_secs(1));
                     }
                 }
+                h.output.send_replace(OutputStatus::Idle);
+                h.request_repaint();
+                thread::sleep(Duration::from_secs(1));
             }
         })
 }
@@ -662,8 +737,74 @@ impl OutputManager {
         self.unsupported = false;
         self.last_attempt = Some(Instant::now());
 
-        // A live format change has to close the current handle first. Remember what was
-        // running so it can be restored if the driver refuses the new format.
+        let old_path = self.key.as_ref().map(|key| key.0.clone());
+        let old_dims = self
+            .writer
+            .as_ref()
+            .map(|writer| (writer.width(), writer.height()));
+        // `key` tracks the last attempted configuration: after a failed switch
+        // that restores the old device, keeping `want` here prevents a retry
+        // on every frame (the note tells the user to press Retry when ready).
+        self.key = Some(want);
+        let path = settings.device_path.as_str();
+
+        // v4l2loopback keeps its current format while another app is using the camera.
+        let mismatch_note = |writer: &V4l2Writer| {
+            ((writer.width(), writer.height()) != (w, hgt)).then(|| {
+                format!(
+                    "The driver kept {}x{} because another app is using the camera. Close that app (or restart it), then press Retry format change.",
+                    writer.width(),
+                    writer.height()
+                )
+            })
+        };
+
+        // Switching to a different device: open the new device while the old
+        // one stays live, so a bad path cannot kill a working camera.
+        let path_changed = old_dims.is_some() && old_path.as_deref() != Some(path);
+        if path_changed {
+            if let Ok(writer) = Self::open_writer(path, w, hgt) {
+                let note = mismatch_note(&writer);
+                self.activate(h, path, writer, note);
+                return;
+            }
+            // The new device could not be opened alongside the old writer
+            // (e.g. the Windows publisher mutex our own writer holds). Close
+            // the old writer and retry once before giving up on the switch.
+            self.writer = None;
+            match Self::open_writer(path, w, hgt) {
+                Ok(writer) => {
+                    let note = mismatch_note(&writer);
+                    self.activate(h, path, writer, note);
+                    return;
+                }
+                Err(e) => {
+                    debug!("virtual webcam unavailable: {e}");
+                    if let (Some(oldp), Some((pw, ph))) = (old_path.clone(), old_dims) {
+                        if let Ok(writer) = Self::open_writer(&oldp, pw, ph) {
+                            let note = Some(format!(
+                                "Could not switch to {path} {w}x{hgt}: {e}. Still sending {pw}x{ph} on {oldp}."
+                            ));
+                            self.activate(h, &oldp, writer, note);
+                            return;
+                        }
+                    }
+                    self.unsupported = e.is_unsupported();
+                    Self::publish(
+                        h,
+                        OutputStatus::Unavailable {
+                            reason: e.to_string(),
+                            needs_setup: e.needs_setup(),
+                        },
+                    );
+                    return;
+                }
+            }
+        }
+
+        // Same device: a live format change has to close the current handle
+        // first. Remember what was running so it can be restored if the
+        // driver refuses the new format.
         let previous = if changed {
             self.writer
                 .take()
@@ -671,33 +812,21 @@ impl OutputManager {
         } else {
             None
         };
-        let previous_path = self.key.as_ref().map(|key| key.0.clone());
-        self.key = Some(want);
-        let path = settings.device_path.as_str();
 
         match Self::open_writer(path, w, hgt) {
             Ok(writer) => {
-                // v4l2loopback keeps its current format while another app is using the camera.
-                let note = ((writer.width(), writer.height()) != (w, hgt)).then(|| {
-                    format!(
-                        "The driver kept {}x{} because another app is using the camera. Close that app (or restart it), then press Retry format change.",
-                        writer.width(),
-                        writer.height()
-                    )
-                });
+                let note = mismatch_note(&writer);
                 self.activate(h, path, writer, note);
             }
             Err(e) => {
                 debug!("virtual webcam unavailable: {e}");
-                if let (Some((pw, ph)), Some(old_path)) = (previous, previous_path) {
-                    if old_path == path {
-                        if let Ok(writer) = Self::open_writer(path, pw, ph) {
-                            let note = Some(format!(
-                                "Could not switch to {w}x{hgt}: {e}. Still sending {pw}x{ph}. Close the app using the camera, then press Retry format change."
-                            ));
-                            self.activate(h, path, writer, note);
-                            return;
-                        }
+                if let Some((pw, ph)) = previous {
+                    if let Ok(writer) = Self::open_writer(path, pw, ph) {
+                        let note = Some(format!(
+                            "Could not switch to {w}x{hgt}: {e}. Still sending {pw}x{ph}. Close the app using the camera, then press Retry format change."
+                        ));
+                        self.activate(h, path, writer, note);
+                        return;
                     }
                 }
                 self.unsupported = e.is_unsupported();
@@ -851,15 +980,30 @@ fn save_png(rgba: &[u8], width: usize, height: usize) -> Result<PathBuf> {
     let dir = dirs::picture_dir().unwrap_or_else(|| PathBuf::from("."));
     std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
 
+    // Reserve the filename atomically with create_new: screenshots run on
+    // detached threads, and a check-then-create race could make two rapid
+    // captures in the same second truncate each other's file.
     let stamp = timestamp();
-    let mut path = dir.join(format!("CamBridge-{stamp}.png"));
-    let mut n = 2;
-    while path.exists() {
-        path = dir.join(format!("CamBridge-{stamp}-{n}.png"));
-        n += 1;
-    }
-
-    let file = File::create(&path).with_context(|| format!("create {}", path.display()))?;
+    let mut n = 1u32;
+    let (path, file) = loop {
+        let name = if n == 1 {
+            format!("CamBridge-{stamp}.png")
+        } else {
+            format!("CamBridge-{stamp}-{n}.png")
+        };
+        let candidate = dir.join(name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => break (candidate, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+            Err(e) => {
+                return Err(e).with_context(|| format!("create {}", candidate.display()));
+            }
+        }
+    };
     let mut encoder = png::Encoder::new(BufWriter::new(file), width as u32, height as u32);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
@@ -916,8 +1060,20 @@ fn run_pipeline(
                     continue;
                 }
                 if generation != seen_generation {
-                    decoder = Decoder::new().context("re-initialise OpenH264 decoder")?;
-                    seen_generation = generation;
+                    // A failed re-init must not kill the pipeline: keep the
+                    // old generation marker so the next unit retries, and ask
+                    // the phone for a keyframe in case it succeeds partway.
+                    match Decoder::new() {
+                        Ok(fresh) => {
+                            decoder = fresh;
+                            seen_generation = generation;
+                        }
+                        Err(e) => {
+                            debug!("could not re-initialise OpenH264 decoder ({e}); will retry on the next frame");
+                            h.counters.want_keyframe.store(true, Ordering::SeqCst);
+                            continue;
+                        }
+                    }
                 }
                 let started = Instant::now();
                 let decoded = decoder.decode(&unit.data);
@@ -964,7 +1120,16 @@ fn run_pipeline(
                             debug!("decoder returned an inconsistent frame; skipped");
                         }
                     }
-                    Ok(None) => meter.no_picture += 1,
+                    Ok(None) => {
+                        meter.no_picture += 1;
+                        // No picture from a stream that previously produced
+                        // frames usually means the decoder lost its reference;
+                        // ask for a keyframe instead of waiting for the
+                        // stale-frame downgrade below.
+                        if meter.processed > 0 {
+                            h.counters.want_keyframe.store(true, Ordering::SeqCst);
+                        }
+                    }
                     Err(e) => {
                         meter.decode_errors += 1;
                         debug!("decode error (waiting for key-frame): {e}");
@@ -1027,10 +1192,16 @@ mod tests {
                 resolution: Resolution::Hd1080,
             },
             std::net::Ipv4Addr::LOCALHOST.into(),
+            "test-token".to_owned(),
             Arc::new(|| {}),
         );
         let (tx, _rx) = std::sync::mpsc::sync_channel(1);
-        let factory = PeerFactory::new(std::net::Ipv4Addr::LOCALHOST.into(), tx, h);
+        let factory = PeerFactory::new(
+            std::net::Ipv4Addr::LOCALHOST.into(),
+            tx,
+            h,
+            CancellationToken::new(),
+        );
         let mut media = MediaEngine::default();
         for (payload_type, profile, asymmetric) in [(117, "42e01f", 1), (118, "4d001f", 0)] {
             media.register_codec(RTCRtpCodecParameters {

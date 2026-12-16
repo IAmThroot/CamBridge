@@ -80,7 +80,7 @@ impl Status {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Resolution {
     Hd720,
     Hd1080,
@@ -104,7 +104,7 @@ impl Resolution {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Orientation {
     Landscape,
     Portrait,
@@ -122,7 +122,7 @@ impl Orientation {
 }
 
 /// User-adjustable settings (UI -> back-end).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Settings {
     pub device_path: String,
     pub mirror: bool,
@@ -213,6 +213,10 @@ pub struct BackendHandles {
     pub screenshot: Arc<watch::Sender<Option<String>>>,
     pub network: Arc<watch::Sender<NetworkState>>,
     pub refresh_network: Arc<Notify>,
+    /// Current pairing token (changes when the user rotates it).
+    pub pairing_token: Arc<watch::Sender<String>>,
+    /// UI requests a fresh pairing token (old QR codes stop working for new connections).
+    pub rotate_token: Arc<Notify>,
     pub settings: watch::Receiver<Settings>,
     pub counters: Arc<Counters>,
     repaint: Arc<dyn Fn() + Send + Sync>,
@@ -235,6 +239,8 @@ pub struct UiHandles {
     pub screenshot: watch::Receiver<Option<String>>,
     pub network: watch::Receiver<NetworkState>,
     pub refresh_network: Arc<Notify>,
+    pub pairing_token: watch::Receiver<String>,
+    pub rotate_token: Arc<Notify>,
     pub counters: Arc<Counters>,
     pub settings: watch::Sender<Settings>,
 }
@@ -242,6 +248,7 @@ pub struct UiHandles {
 pub fn channels(
     initial: Settings,
     initial_ip: IpAddr,
+    initial_token: String,
     repaint: Arc<dyn Fn() + Send + Sync>,
 ) -> (BackendHandles, UiHandles) {
     let (status_tx, status_rx) = watch::channel(Status::WaitingForPhone);
@@ -255,6 +262,8 @@ pub fn channels(
         note: None,
     });
     let refresh_network = Arc::new(Notify::new());
+    let rotate_token = Arc::new(Notify::new());
+    let (pairing_tx, pairing_rx) = watch::channel(initial_token);
     let counters = Arc::new(Counters::default());
     let (settings_tx, settings_rx) = watch::channel(initial);
 
@@ -267,6 +276,8 @@ pub fn channels(
         screenshot: Arc::new(shot_tx),
         network: Arc::new(network_tx),
         refresh_network: Arc::clone(&refresh_network),
+        pairing_token: Arc::new(pairing_tx),
+        rotate_token: Arc::clone(&rotate_token),
         settings: settings_rx,
         counters: Arc::clone(&counters),
         repaint,
@@ -280,6 +291,8 @@ pub fn channels(
         screenshot: shot_rx,
         network: network_rx,
         refresh_network,
+        pairing_token: pairing_rx,
+        rotate_token,
         counters,
         settings: settings_tx,
     };

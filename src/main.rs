@@ -105,6 +105,176 @@ fn parse_args() -> Result<Args> {
     })
 }
 
+/// OS-level single-instance lock. The held handle's lifetime is the lock;
+/// the OS releases it if the process dies, so no stale-lock handling needed.
+struct InstanceLock {
+    #[allow(dead_code)]
+    inner: InstanceInner,
+}
+
+enum InstanceInner {
+    #[cfg(target_os = "linux")]
+    #[allow(dead_code)] // held purely for the flock side effect
+    File(std::fs::File),
+    #[cfg(windows)]
+    Handle(*mut std::ffi::c_void),
+    #[cfg(not(any(target_os = "linux", windows)))]
+    None,
+}
+
+#[cfg(windows)]
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+        }
+        if let InstanceInner::Handle(handle) = &self.inner {
+            unsafe { CloseHandle(*handle) };
+        }
+    }
+}
+
+fn instance_lock_path() -> Option<PathBuf> {
+    dirs::config_dir().map(|d| d.join("cambridge").join("instance.lock"))
+}
+
+#[cfg(target_os = "linux")]
+fn acquire_single_instance() -> Result<Option<InstanceLock>> {
+    use std::os::unix::io::AsRawFd;
+
+    let Some(path) = instance_lock_path() else {
+        return Ok(None);
+    };
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .with_context(|| format!("open {}", path.display()))?;
+    // SAFETY: `file` owns the fd for the duration of the call.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc != 0 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::EWOULDBLOCK) {
+            bail!("CamBridge is already running");
+        }
+        return Err(error).context("lock the single-instance file");
+    }
+    Ok(Some(InstanceLock {
+        inner: InstanceInner::File(file),
+    }))
+}
+
+#[cfg(windows)]
+fn acquire_single_instance() -> Result<Option<InstanceLock>> {
+    use std::ffi::c_void;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateFileW(
+            name: *const u16,
+            access: u32,
+            share: u32,
+            attrs: *const c_void,
+            disposition: u32,
+            flags: u32,
+            template: *mut c_void,
+        ) -> *mut c_void;
+        fn LockFileEx(
+            handle: *mut c_void,
+            flags: u32,
+            reserved: u32,
+            bytes_to_lock_low: u32,
+            bytes_to_lock_high: u32,
+            overlapped: *mut c_void,
+        ) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+        fn GetLastError() -> u32;
+    }
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        event: *mut c_void,
+    }
+
+    let Some(path) = instance_lock_path() else {
+        return Ok(None);
+    };
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    }
+    let wide: Vec<u16> = path
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const OPEN_ALWAYS: u32 = 4;
+    // SAFETY: `wide` is NUL-terminated and outlives the call.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_ALWAYS,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle.is_null() || handle == -1isize as *mut c_void {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("open {}", path.display()));
+    }
+    let mut overlapped = Overlapped {
+        internal: 0,
+        internal_high: 0,
+        offset: 0,
+        offset_high: 0,
+        event: std::ptr::null_mut(),
+    };
+    const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
+    const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x0000_0001;
+    // SAFETY: `handle` is a valid file handle and `overlapped` outlives the call.
+    let locked = unsafe {
+        LockFileEx(
+            handle,
+            LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+            0,
+            1,
+            0,
+            &mut overlapped as *mut Overlapped as *mut c_void,
+        )
+    };
+    if locked == 0 {
+        let error = unsafe { GetLastError() };
+        unsafe { CloseHandle(handle) };
+        // ERROR_LOCK_VIOLATION
+        if error == 33 {
+            bail!("CamBridge is already running");
+        }
+        bail!("could not lock the single-instance file (error {error})");
+    }
+    Ok(Some(InstanceLock {
+        inner: InstanceInner::Handle(handle),
+    }))
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn acquire_single_instance() -> Result<Option<InstanceLock>> {
+    let _ = InstanceInner::None;
+    Ok(None)
+}
+
 /// Print panics and append them (with a backtrace) to `crash.log` in the config folder.
 fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
@@ -121,10 +291,15 @@ fn install_panic_hook() {
         eprintln!("{report}");
         if let Some(dir) = dirs::config_dir().map(|d| d.join("cambridge")) {
             let _ = std::fs::create_dir_all(&dir);
+            // Keep crash.log bounded: rotate once past ~1 MB.
+            let log_path = dir.join("crash.log");
+            if std::fs::metadata(&log_path).is_ok_and(|m| m.len() > 1_000_000) {
+                let _ = std::fs::rename(&log_path, dir.join("crash.log.1"));
+            }
             if let Ok(mut file) = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
-                .open(dir.join("crash.log"))
+                .open(log_path)
             {
                 use std::io::Write;
                 let _ = file.write_all(report.as_bytes());
@@ -150,6 +325,9 @@ fn main() -> Result<()> {
         println!("Send it to your phone and follow INSTALL-CA.md (Android and iOS steps).");
         return Ok(());
     }
+    // Held until the GUI exits: a second instance would fight over the HTTPS
+    // port, certificate files, and the virtual camera device.
+    let _instance_lock = acquire_single_instance()?;
     let device = args.device.unwrap_or_else(|| {
         v4l2_out::find_cambridge_device().unwrap_or_else(|| {
             if cfg!(target_os = "linux") {

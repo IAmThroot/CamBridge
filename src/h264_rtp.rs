@@ -18,7 +18,12 @@ impl Reorder {
     pub fn push(&mut self, packet: Packet, now: Instant) {
         let seq = packet.header.sequence_number;
         let next = *self.next.get_or_insert(seq);
-        if seq.wrapping_sub(next) < 0x8000
+        // Hard cap on buffered out-of-order packets (the sequence window alone
+        // would allow ~32k). The expected packet is always accepted so an
+        // in-order stream can drain a full buffer.
+        let capped = seq != next && self.pending.len() >= MAX_PENDING;
+        if !capped
+            && seq.wrapping_sub(next) < 0x8000
             && !self
                 .pending
                 .iter()
@@ -53,7 +58,6 @@ impl Reorder {
     }
 }
 
-#[derive(Default)]
 pub struct Assembler {
     data: Vec<u8>,
     timestamp: Option<u32>,
@@ -62,6 +66,23 @@ pub struct Assembler {
     idr: bool,
     inter: bool,
     pub need_keyframe: bool,
+}
+
+impl Default for Assembler {
+    fn default() -> Self {
+        // A stream can be joined mid-GOP (packets before promotion are
+        // discarded upstream), so start out needing a keyframe: only a
+        // complete IDR access unit clears recovery state.
+        Self {
+            data: Vec::new(),
+            timestamp: None,
+            damaged: false,
+            fragment: None,
+            idr: false,
+            inter: false,
+            need_keyframe: true,
+        }
+    }
 }
 
 impl Assembler {

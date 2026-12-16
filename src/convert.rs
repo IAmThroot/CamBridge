@@ -6,7 +6,7 @@
 use std::cell::RefCell;
 
 /// Clockwise rotation applied to the incoming picture.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Rotation {
     #[default]
     R0,
@@ -224,6 +224,48 @@ pub fn bgr24_bottom_up_to_rgba(
     });
 }
 
+/// Run `work(dy_base, band)` across up to 4 threads for HD+ frames, keeping
+/// top-down row order (the mirror of `run_bgr_bands` for bottom-up output).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn run_row_bands<F>(out: &mut [u8], stride: usize, dw: usize, dh: usize, work: F)
+where
+    F: Fn(usize, &mut [u8]) + Sync,
+{
+    let workers = if dw * dh >= 1280 * 720 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(4)
+            .min(dh)
+    } else {
+        1
+    };
+    if workers <= 1 {
+        work(0, out);
+        return;
+    }
+    let rows_per_band = dh.div_ceil(workers);
+    let band_bytes = rows_per_band * stride;
+    let mut bands: Vec<(usize, &mut [u8])> = Vec::with_capacity(workers);
+    let mut row_offset = 0usize;
+    for chunk in out.chunks_mut(band_bytes) {
+        let band_rows = chunk.len() / stride;
+        bands.push((row_offset, chunk));
+        row_offset += band_rows;
+    }
+    let Some((last, rest)) = bands.split_last_mut() else {
+        return;
+    };
+    let work_ref = &work;
+    std::thread::scope(|s| {
+        for (dy_base, chunk) in rest.iter_mut() {
+            let dy_base = *dy_base;
+            s.spawn(move || work_ref(dy_base, chunk));
+        }
+        work_ref(last.0, last.1);
+    });
+}
+
 /// Convert to RGBA8 (GUI preview, screenshots). Leaves `out` empty for invalid input.
 pub fn i420_to_rgba(src: &I420Frame, dw: usize, dh: usize, t: Transform, out: &mut Vec<u8>) {
     out.clear();
@@ -233,18 +275,21 @@ pub fn i420_to_rgba(src: &I420Frame, dw: usize, dh: usize, t: Transform, out: &m
     out.resize(dw * dh * 4, 0);
     let bt709 = src.width >= 1280 || src.height >= 720;
     Mapper::with(src.width, src.height, dw, dh, t, |map| {
-        for (dy, row) in out.chunks_exact_mut(dw * 4).enumerate() {
-            for (dx, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                let (sx, sy) = map.src(dx, dy);
-                let [r, g, b] = yuv_to_rgb(
-                    src.y[sy * src.y_stride + sx],
-                    src.u[(sy >> 1) * src.u_stride + (sx >> 1)],
-                    src.v[(sy >> 1) * src.v_stride + (sx >> 1)],
-                    bt709,
-                );
-                *px = [r, g, b, 255];
+        run_row_bands(out, dw * 4, dw, dh, |dy_base, band| {
+            for (local_dy, row) in band.chunks_exact_mut(dw * 4).enumerate() {
+                let dy = dy_base + local_dy;
+                for (dx, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let (sx, sy) = map.src(dx, dy);
+                    let [r, g, b] = yuv_to_rgb(
+                        src.y[sy * src.y_stride + sx],
+                        src.u[(sy >> 1) * src.u_stride + (sx >> 1)],
+                        src.v[(sy >> 1) * src.v_stride + (sx >> 1)],
+                        bt709,
+                    );
+                    *px = [r, g, b, 255];
+                }
             }
-        }
+        });
     });
 }
 
@@ -403,16 +448,19 @@ pub fn i420_to_yuyv(src: &I420Frame, dw: usize, dh: usize, t: Transform, out: &m
     }
     out.resize(dw * dh * 2, 0);
     Mapper::with(src.width, src.height, dw, dh, t, |map| {
-        for (dy, row) in out.chunks_exact_mut(dw * 2).enumerate() {
-            for (pair, quad) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                let (xa, ya) = map.src(pair * 2, dy);
-                let (xb, yb) = map.src(pair * 2 + 1, dy);
-                quad[0] = src.y[ya * src.y_stride + xa];
-                quad[1] = src.u[(ya >> 1) * src.u_stride + (xa >> 1)];
-                quad[2] = src.y[yb * src.y_stride + xb];
-                quad[3] = src.v[(ya >> 1) * src.v_stride + (xa >> 1)];
+        run_row_bands(out, dw * 2, dw, dh, |dy_base, band| {
+            for (local_dy, row) in band.chunks_exact_mut(dw * 2).enumerate() {
+                let dy = dy_base + local_dy;
+                for (pair, quad) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let (xa, ya) = map.src(pair * 2, dy);
+                    let (xb, yb) = map.src(pair * 2 + 1, dy);
+                    quad[0] = src.y[ya * src.y_stride + xa];
+                    quad[1] = src.u[(ya >> 1) * src.u_stride + (xa >> 1)];
+                    quad[2] = src.y[yb * src.y_stride + xb];
+                    quad[3] = src.v[(ya >> 1) * src.v_stride + (xa >> 1)];
+                }
             }
-        }
+        });
     });
 }
 

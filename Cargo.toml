@@ -1,6 +1,6 @@
 [package]
 name = "cambridge"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 rust-version = "1.89"
 description = "Turn any phone into a low-latency HD webcam via a zero-install web client"
@@ -20,6 +20,8 @@ axum = { version = "0.7", features = ["ws"] }
 axum-server = { version = "0.7", features = ["tls-rustls"] }
 rustls = "0.23"
 rcgen = "0.13"
+# Validate cached certificates (key match / expiry) before reusing them.
+x509-parser = "0.16"
 local-ip-address = "0.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -9,6 +9,7 @@ const S = {
   orient: "landscape",  // "landscape" | "portrait"
   bitrate: 4000000,
   stream: null, pc: null, ws: null, sender: null, wake: null,
+  starting: false,     // true while start() is in flight; the go button can cancel it
   statsTimer: null, prev: null,
   swapChain: Promise.resolve(), toastTimer: null,
   session: 0,           // bumped by every start() and stop(); async work from an older session must not touch the UI
@@ -168,7 +169,10 @@ async function start() {
   const live = () => S.session === session;
   const check = () => { if (!live()) throw new Cancelled("cancelled"); };
 
-  $("go").disabled = true;
+  // Keep the go button enabled as a cancel control while startup is in
+  // flight, so a stuck getUserMedia/socket wait never traps the user.
+  S.starting = true;
+  $("go").textContent = "Stop streaming";
   setControlsDisabled(true);
   try {
     setState("Starting camera…", "busy");
@@ -232,13 +236,21 @@ async function start() {
     stop(true);
     setState(e.name === "NotAllowedError" ? "Camera permission denied" : (e.message || "Error"), "error");
   } finally {
-    $("go").disabled = false;
-    setControlsDisabled(false);
+    // Only the live session may reset startup UI. A cancelled/superseded
+    // start was already cleaned up by stop() (or a newer start owns the UI).
+    if (live()) {
+      S.starting = false;
+      $("go").disabled = false;
+      setControlsDisabled(false);
+    }
   }
 }
 
 function stop(keepState) {
   S.session++;                       // cancels any startup or camera switch still in flight
+  S.starting = false;
+  $("go").disabled = false;
+  setControlsDisabled(false);
   clearInterval(S.statsTimer); S.statsTimer = null; S.prev = null;
   if (S.ws) {
     S.ws.onmessage = S.ws.onclose = S.ws.onerror = null;
@@ -343,7 +355,7 @@ function startStats() {
   }, 1000);
 }
 
-$("go").addEventListener("click", () => (S.pc ? stop(false) : start()));
+$("go").addEventListener("click", () => (S.pc || S.starting ? stop(false) : start()));
 $("flip").addEventListener("click", () =>
   applyCamera(() => { S.facing = S.facing === "user" ? "environment" : "user"; }));
 for (const h of [720, 1080]) {

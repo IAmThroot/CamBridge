@@ -8,9 +8,11 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::Request;
 use axum::extract::State;
-use axum::http::{header, StatusCode};
-use axum::response::IntoResponse;
+use axum::http::{header, HeaderName, HeaderValue, StatusCode};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 use axum_server::tls_rustls::RustlsConfig;
@@ -35,7 +37,8 @@ const APP_ICON_SVG: &str = include_str!("../assets/icons/cambridge.svg");
 
 struct AppState {
     ca_pem: Option<Arc<String>>,
-    pairing_token: Arc<String>,
+    /// Rotatable pairing token; WebSocket upgrades must present the current one.
+    pairing_token: Arc<std::sync::RwLock<String>>,
     factory: Arc<PeerFactory>,
     negotiate: Arc<Mutex<()>>,
     shutdown: CancellationToken,
@@ -59,6 +62,28 @@ enum ClientMsg {
 enum ServerMsg {
     Answer { sdp: String },
     Error { message: String },
+}
+
+fn generate_pairing_token() -> Result<String> {
+    let mut token = [0u8; 32];
+    rustls::crypto::aws_lc_rs::default_provider()
+        .secure_random
+        .fill(&mut token)
+        .map_err(|_| anyhow::anyhow!("could not generate the pairing token"))?;
+    Ok(token.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// Constant-time-ish equality for the pairing token (length is not secret:
+/// tokens are always 64 hex chars, but do not short-circuit on content).
+fn token_matches(provided: &str, expected: &str) -> bool {
+    let (a, b) = (provided.as_bytes(), expected.as_bytes());
+    let mut diff = (a.len() ^ b.len()) as u32;
+    for i in 0..a.len().max(b.len()) {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= u32::from(x ^ y);
+    }
+    diff == 0
 }
 
 /// Start the Tokio runtime on a dedicated thread; the UI thread is never blocked.
@@ -139,15 +164,48 @@ async fn run(cfg: AppConfig, h: BackendHandles, shutdown: CancellationToken) -> 
 
     let state = Arc::new(AppState {
         ca_pem,
-        pairing_token: Arc::new(cfg.pairing_token.clone()),
-        factory: PeerFactory::new(cfg.lan_ip, frame_tx, h.clone()),
+        pairing_token: Arc::new(std::sync::RwLock::new(cfg.pairing_token.clone())),
+        factory: PeerFactory::new(cfg.lan_ip, frame_tx, h.clone(), local.clone()),
         negotiate: Arc::new(Mutex::new(())),
         shutdown: local.clone(),
         current: Mutex::new(None),
     });
 
+    // Token rotation: the UI's Refresh QR button asks for a fresh pairing
+    // token so previously displayed/scanned QR codes stop working for new
+    // connections. Already-established streams are unaffected.
+    {
+        let state = Arc::clone(&state);
+        let h = h.clone();
+        let token = local.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = token.cancelled() => break,
+                    _ = h.rotate_token.notified() => {}
+                }
+                match generate_pairing_token() {
+                    Ok(new_token) => {
+                        *state
+                            .pairing_token
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner()) = new_token.clone();
+                        h.pairing_token.send_replace(new_token);
+                        h.request_repaint();
+                        info!("pairing token rotated");
+                    }
+                    Err(e) => warn!("could not rotate pairing token: {e}"),
+                }
+            }
+        });
+    }
+
     {
         let mut active_ip = cfg.lan_ip;
+        // IP the currently served certificate was issued for. Kept separate
+        // from `active_ip`: a failed reload must be retried on the next
+        // refresh instead of being marked done.
+        let mut cert_ip = cfg.lan_ip;
         let has_custom_tls = cfg.has_custom_tls();
         let tls = tls.clone();
         let state = Arc::clone(&state);
@@ -163,18 +221,21 @@ async fn run(cfg: AppConfig, h: BackendHandles, shutdown: CancellationToken) -> 
                     Ok(new_ip) => {
                         state.factory.set_lan_ip(new_ip);
                         let mut tls_err = None;
-                        if !has_custom_tls && new_ip != active_ip {
+                        if !has_custom_tls && new_ip != cert_ip {
                             match certs::load_or_create(new_ip) {
                                 Ok(material) => {
-                                    if let Err(e) = tls
+                                    match tls
                                         .reload_from_pem(
                                             material.server_cert_pem.into_bytes(),
                                             material.server_key_pem.into_bytes(),
                                         )
                                         .await
                                     {
-                                        warn!("failed to reload TLS certificate for {new_ip}: {e}");
-                                        tls_err = Some(format!("TLS reload failed: {e}"));
+                                        Ok(()) => cert_ip = new_ip,
+                                        Err(e) => {
+                                            warn!("failed to reload TLS certificate for {new_ip}: {e}");
+                                            tls_err = Some(format!("TLS reload failed: {e}"));
+                                        }
                                     }
                                 }
                                 Err(e) => {
@@ -211,7 +272,8 @@ async fn run(cfg: AppConfig, h: BackendHandles, shutdown: CancellationToken) -> 
         .route("/ws", get(ws_handler))
         .route("/ca.crt", get(ca_cert_https))
         .route("/healthz", get(|| async { "ok" }))
-        .with_state(Arc::clone(&state));
+        .with_state(Arc::clone(&state))
+        .layer(axum::middleware::from_fn(security_headers));
 
     let handle = Handle::new();
     {
@@ -238,6 +300,30 @@ async fn run(cfg: AppConfig, h: BackendHandles, shutdown: CancellationToken) -> 
     let _ = pipeline.join();
 
     served.with_context(|| format!("HTTPS server on port {} failed", cfg.port))
+}
+
+/// Baseline security headers for the phone client. `Referrer-Policy: no-referrer`
+/// also keeps the pairing token (in the page URL) out of outbound referrers.
+async fn security_headers(req: Request, next: Next) -> Response {
+    let mut response = next.run(req).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        HeaderName::from_static("content-security-policy"),
+        HeaderValue::from_static(
+            "default-src 'self'; script-src 'self'; style-src 'self'; \
+             img-src 'self' data:; media-src 'self' blob:; connect-src 'self' wss:; \
+             frame-ancestors 'none'; base-uri 'none'",
+        ),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    response
 }
 
 async fn ca_cert(State(pem): State<Arc<String>>) -> impl IntoResponse {
@@ -308,7 +394,16 @@ async fn ws_handler(
     axum::extract::Query(query): axum::extract::Query<WsQuery>,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
-    if query.token.as_deref() != Some(state.pairing_token.as_str()) {
+    let expected = state
+        .pairing_token
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if !query
+        .token
+        .as_deref()
+        .is_some_and(|t| token_matches(t, &expected))
+    {
         warn!("rejected unauthorized WebSocket connection (invalid or missing pairing token)");
         return StatusCode::UNAUTHORIZED.into_response();
     }
@@ -361,8 +456,21 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>) {
     let mut pending: Option<PendingPeer> = None;
 
     loop {
+        // Evaluated before `select!` so the idle branch does not borrow
+        // `pending` while the connected branch mutably borrows it.
+        let idle_eligible = pending.is_none() && own.is_none();
         let message = tokio::select! {
             _ = state.shutdown.cancelled() => break,
+            // Reap sockets that never negotiated (half-open connections from
+            // dropped networks would otherwise leak a task forever). A socket
+            // with a promoted peer legitimately stays idle while streaming.
+            _ = async move {
+                if idle_eligible {
+                    tokio::time::sleep(Duration::from_secs(300)).await;
+                } else {
+                    std::future::pending::<()>().await
+                }
+            } => break,
             message = socket.recv() => message,
             connected = async {
                 match &mut pending {

@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write   # needed to attach files to a GitHub release
+  contents: read # the release job below elevates this for publishing only
 
 env:
   CARGO_TERM_COLOR: always
@@ -50,6 +50,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: clippy
 
       - uses: Swatinem/rust-cache@v2
 
@@ -71,6 +72,9 @@ jobs:
         run: |
           choco install nasm -y --no-progress
           "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
 
       - name: Test
         run: cargo test --release --locked
@@ -116,6 +120,7 @@ jobs:
 
           curl -fsSL -o appimagetool-x86_64.AppImage \
             https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          echo "e8c1169c4af66c3184d7ee110713d4be04befe671fa358e2c1591ee840553b03  appimagetool-x86_64.AppImage" | sha256sum -c -
           chmod +x appimagetool-x86_64.AppImage
           ARCH=x86_64 ./appimagetool-x86_64.AppImage --appimage-extract-and-run \
             "$appdir" "CamBridge-linux-x86_64.AppImage"
@@ -152,6 +157,8 @@ jobs:
 
   release:
     name: publish release
+    permissions:
+      contents: write # needed to attach files to a GitHub release
     # Releases ship the artifacts that were built and tested above. The rustfmt job still runs on every
     # push and pull request, but a formatting slip no longer blocks a tagged release.
     needs: build

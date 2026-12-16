@@ -78,7 +78,7 @@ impl CamBridgeApp {
     pub fn new(cc: &eframe::CreationContext<'_>, cfg: AppConfig) -> Result<Self> {
         apply_theme(&cc.egui_ctx);
 
-        let settings = Settings {
+        let mut settings = Settings {
             device_path: cfg.device.clone(),
             mirror: false,
             flip_vertical: false,
@@ -86,11 +86,25 @@ impl CamBridgeApp {
             orientation: Orientation::Landscape,
             resolution: Resolution::Hd720,
         };
+        // Restore the previous session's picture settings. The device path
+        // always comes from this launch (CLI flag or auto-detection), never
+        // from the saved file, so a moved/renamed device cannot go stale.
+        if let Some(saved) = load_saved_settings() {
+            settings.mirror = saved.mirror;
+            settings.flip_vertical = saved.flip_vertical;
+            settings.rotation = saved.rotation;
+            settings.orientation = saved.orientation;
+            settings.resolution = saved.resolution;
+        }
 
         let ctx = cc.egui_ctx.clone();
         let repaint: Arc<dyn Fn() + Send + Sync> = Arc::new(move || ctx.request_repaint());
-        let (backend_handles, ui) =
-            shared::channels(settings.clone(), cfg.lan_ip, Arc::clone(&repaint));
+        let (backend_handles, ui) = shared::channels(
+            settings.clone(),
+            cfg.lan_ip,
+            cfg.pairing_token.clone(),
+            Arc::clone(&repaint),
+        );
 
         let url = cfg.url();
         let ca_url = cfg.ca_https_url();
@@ -181,6 +195,16 @@ impl CamBridgeApp {
     }
 
     fn poll_background(&mut self) {
+        if self.ui.pairing_token.has_changed().unwrap_or(false) {
+            let token = self.ui.pairing_token.borrow_and_update().clone();
+            if token != self.cfg.pairing_token {
+                self.cfg.pairing_token = token;
+                self.url = self.cfg.url();
+                if let Ok(img) = qr_image(&self.url) {
+                    self.qr.set(img, TextureOptions::NEAREST);
+                }
+            }
+        }
         if self.ui.network.has_changed().unwrap_or(false) {
             let net = self.ui.network.borrow_and_update().clone();
             self.net_msg = net.note;
@@ -206,6 +230,7 @@ impl CamBridgeApp {
                         self.settings.device_path = path.clone();
                         self.device_input = path;
                         let _ = self.ui.settings.send_replace(self.settings.clone());
+                        save_saved_settings(&self.settings);
                     }
                 }
                 Err(TryRecvError::Disconnected) => {
@@ -303,12 +328,13 @@ impl CamBridgeApp {
                 if ui
                     .button("Refresh QR")
                     .on_hover_text(
-                        "Re-detect your LAN IP and update the QR code after switching networks",
+                        "Re-detect your LAN IP, issue a new pairing code, and update the QR code after switching networks (old QR codes stop working for new connections; a phone that is already streaming keeps its connection)",
                     )
                     .clicked()
                 {
-                    self.net_msg = Some("Refreshing network address...".to_owned());
+                    self.net_msg = Some("Refreshing network address and pairing code...".to_owned());
                     self.ui.refresh_network.notify_one();
+                    self.ui.rotate_token.notify_one();
                 }
             });
             if let Some(msg) = &self.net_msg {
@@ -498,6 +524,7 @@ impl CamBridgeApp {
 
         if changed {
             let _ = self.ui.settings.send_replace(self.settings.clone());
+            save_saved_settings(&self.settings);
         }
     }
 
@@ -652,6 +679,33 @@ impl Drop for CamBridgeApp {
         if let Some(handle) = self.backend.take() {
             let _ = handle.join();
         }
+    }
+}
+
+fn saved_settings_path() -> Option<std::path::PathBuf> {
+    dirs::config_dir().map(|d| d.join("cambridge").join("settings.json"))
+}
+
+fn load_saved_settings() -> Option<Settings> {
+    let text = std::fs::read_to_string(saved_settings_path()?).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// Best-effort persistence (temp file + rename); failures are silently
+/// ignored because the settings still apply for this session.
+fn save_saved_settings(settings: &Settings) {
+    let Some(path) = saved_settings_path() else {
+        return;
+    };
+    let Ok(text) = serde_json::to_string(settings) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp_path = path.with_extension("json.tmp");
+    if std::fs::write(&tmp_path, text).is_ok() {
+        let _ = std::fs::rename(&tmp_path, &path);
     }
 }
 

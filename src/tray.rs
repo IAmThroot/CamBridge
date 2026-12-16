@@ -43,13 +43,17 @@ fn desktop_string(value: &str) -> String {
 
 #[cfg(target_os = "linux")]
 fn desktop_exec(path: &str) -> String {
-    let argument = path
-        .replace('\\', "\\\\")
+    // The result is placed inside double quotes in `Exec="..."`. Per the
+    // desktop-entry spec, only `"`, `` ` ``, `$`, and `\` need backslash
+    // escapes inside quotes; spaces are literal there. Do NOT also run the
+    // unquoted escaping (`desktop_string`) over it — that double-escapes
+    // backslashes and turns spaces into an invalid `\s` inside the quotes.
+    path.replace('\\', "\\\\")
         .replace('"', "\\\"")
         .replace('$', "\\$")
         .replace('`', "\\`")
-        .replace('%', "%%");
-    desktop_string(&argument)
+        .replace('\n', "\\n")
+        .replace('%', "%%")
 }
 
 /// On Linux, Wayland compositors match the window's `app_id` ("cambridge") against a `.desktop`
@@ -69,12 +73,14 @@ pub fn ensure_desktop_icon() {
         let _ = std::fs::create_dir_all(&svg_dir);
         let _ = std::fs::create_dir_all(&app_dir);
 
+        // Refresh installed icons when they differ, so upgrades are not
+        // stuck with stale artwork forever.
         let png_path = png_dir.join("cambridge.png");
-        if !png_path.exists() {
+        if std::fs::read(&png_path).ok().as_deref() != Some(APP_ICON_PNG) {
             let _ = std::fs::write(&png_path, APP_ICON_PNG);
         }
         let svg_path = svg_dir.join("cambridge.svg");
-        if !svg_path.exists() {
+        if std::fs::read(&svg_path).ok().as_deref() != Some(APP_ICON_SVG) {
             let _ = std::fs::write(&svg_path, APP_ICON_SVG);
         }
 
@@ -372,6 +378,7 @@ mod imp {
     pub fn spawn(
         _tx: Sender<TrayCommand>,
         _repaint: Arc<dyn Fn() + Send + Sync>,
+        _hwnd: Option<isize>,
     ) -> Option<Handle> {
         None
     }

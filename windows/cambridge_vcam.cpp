@@ -80,7 +80,7 @@ static HRESULT FillVideoMediaType(AM_MEDIA_TYPE* pmt, uint32_t w, uint32_t h) {
 // Call only on an owned, validated RGB24 media type, before offering it downstream.
 static void NormalizeVideoFormat(AM_MEDIA_TYPE& type, REFERENCE_TIME defaultInterval) {
     auto& video = *reinterpret_cast<VIDEOINFOHEADER*>(type.pbFormat);
-    if (!video.AvgTimePerFrame) video.AvgTimePerFrame = defaultInterval;
+    if (!video.AvgTimePerFrame) video.AvgTimePerFrame = defaultInterval ? defaultInterval : 333333;
     type.lSampleSize = (ULONG)(BgrStride(video.bmiHeader.biWidth) * video.bmiHeader.biHeight);
     video.bmiHeader.biSizeImage = type.lSampleSize;
     video.dwBitRate = (DWORD)((uint64_t)type.lSampleSize * 8 * 10000000 / video.AvgTimePerFrame);
@@ -234,8 +234,10 @@ public:
         return (n == c) ? S_OK : S_FALSE;
     }
     HRESULT STDMETHODCALLTYPE Skip(ULONG c) override {
-        m_idx += c;
-        return (m_idx <= m_count) ? S_OK : S_FALSE;
+        const ULONG remaining = m_idx < m_count ? m_count - m_idx : 0;
+        const ULONG skipped = c < remaining ? c : remaining;
+        m_idx += skipped;
+        return (skipped == c) ? S_OK : S_FALSE;
     }
     HRESULT STDMETHODCALLTYPE Reset() override { m_idx = 0; return S_OK; }
     HRESULT STDMETHODCALLTYPE Clone(IEnumMediaTypes** pp) override {
@@ -269,6 +271,9 @@ class CamBridgePin : public IPin, public IAMStreamConfig, public IKsPropertySet,
     CONDITION_VARIABLE m_stopped;
     bool m_stopping = false;
     bool m_disconnecting = false;
+    // Set while Connect negotiates outside m_cs; a second Connect must not
+    // pass the not-connected check and overwrite the first one's adoption.
+    bool m_connecting = false;
 
     static DWORD WINAPI ThreadProc(LPVOID param) {
         auto* pin = static_cast<CamBridgePin*>(param);
@@ -313,6 +318,12 @@ class CamBridgePin : public IPin, public IAMStreamConfig, public IKsPropertySet,
         m_mtValid = true;
     }
 
+    void EndConnect() {
+        EnterCriticalSection(&m_cs);
+        m_connecting = false;
+        LeaveCriticalSection(&m_cs);
+    }
+
 public:
     CamBridgePin(CamBridgeFilter* filter)
         : m_ref(1), m_filter(filter), m_connected(nullptr), m_inputPin(nullptr),
@@ -340,7 +351,7 @@ public:
     HRESULT StartStreaming() {
         EnterCriticalSection(&m_cs);
         HRESULT result = S_OK;
-        if (m_stopping || m_disconnecting || m_reconnectPeer) {
+        if (m_stopping || m_disconnecting || m_connecting || m_reconnectPeer) {
             result = VFW_E_WRONG_STATE;
         } else if (!m_thread && m_connected && m_alloc) {
             m_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -422,6 +433,7 @@ public:
         EnterCriticalSection(&m_cs);
         HRESULT hr;
         if (m_connected) hr = VFW_E_ALREADY_CONNECTED;
+        else if (m_connecting) hr = VFW_E_WRONG_STATE;
         else if (m_reconnectPeer && m_reconnectPeer != pReceivePin) hr = VFW_E_WRONG_STATE;
         else if (pmt && !AcceptsFormat(pmt)) hr = VFW_E_TYPE_NOT_ACCEPTED;
         else {
@@ -430,6 +442,7 @@ public:
             if (SUCCEEDED(hr)) {
                 const auto& video = *reinterpret_cast<const VIDEOINFOHEADER*>(selected->pbFormat);
                 NormalizeVideoFormat(chosen, m_formatExplicit || m_reconnectType ? video.AvgTimePerFrame : 333333);
+                m_connecting = true;
             }
         }
         LeaveCriticalSection(&m_cs);
@@ -437,6 +450,7 @@ public:
         hr = pReceivePin->ReceiveConnection(this, &chosen);
         if (hr != S_OK) {
             FreeMediaType(&chosen);
+            EndConnect();
             return FAILED(hr) ? hr : VFW_E_TYPE_NOT_ACCEPTED;
         }
 
@@ -445,6 +459,7 @@ public:
         if (FAILED(hr) || !inputPin) {
             pReceivePin->Disconnect();
             FreeMediaType(&chosen);
+            EndConnect();
             return VFW_E_NO_TRANSPORT;
         }
 
@@ -467,16 +482,19 @@ public:
                 inputPin->Release();
                 pReceivePin->Disconnect();
                 FreeMediaType(&chosen);
+                EndConnect();
                 return hr;
             }
         } else {
             inputPin->Release();
             pReceivePin->Disconnect();
             FreeMediaType(&chosen);
+            EndConnect();
             return E_OUTOFMEMORY;
         }
 
         EnterCriticalSection(&m_cs);
+        m_connecting = false;
         AdoptFormat(chosen);
         m_connected = pReceivePin;
         m_connected->AddRef();
@@ -496,12 +514,21 @@ public:
         m_disconnecting = true;
         LeaveCriticalSection(&m_cs);
         StopStreaming();
+        // Detach under the lock, but Release outside it: a downstream
+        // object's final Release must never run (and potentially reenter
+        // this pin) while we hold the non-reentrant m_cs.
+        IMemAllocator* alloc = nullptr;
+        IMemInputPin* inputPin = nullptr;
+        IPin* connected = nullptr;
         EnterCriticalSection(&m_cs);
-        if (m_alloc) { m_alloc->Release(); m_alloc = nullptr; }
-        if (m_inputPin) { m_inputPin->Release(); m_inputPin = nullptr; }
-        if (m_connected) { m_connected->Release(); m_connected = nullptr; }
+        alloc = m_alloc; m_alloc = nullptr;
+        inputPin = m_inputPin; m_inputPin = nullptr;
+        connected = m_connected; m_connected = nullptr;
         m_disconnecting = false;
         LeaveCriticalSection(&m_cs);
+        if (alloc) alloc->Release();
+        if (inputPin) inputPin->Release();
+        if (connected) connected->Release();
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE ConnectedTo(IPin** pp) override {
@@ -670,12 +697,17 @@ public:
         if (fetched) *fetched = n;
         return (n == c) ? S_OK : S_FALSE;
     }
-    HRESULT STDMETHODCALLTYPE Skip(ULONG c) override { m_idx += c; return (m_idx <= 1) ? S_OK : S_FALSE; }
+    HRESULT STDMETHODCALLTYPE Skip(ULONG c) override {
+        const ULONG remaining = m_idx < 1 ? 1 - m_idx : 0;
+        const ULONG skipped = c < remaining ? c : remaining;
+        m_idx += skipped;
+        return (skipped == c) ? S_OK : S_FALSE;
+    }
     HRESULT STDMETHODCALLTYPE Reset() override { m_idx = 0; return S_OK; }
     HRESULT STDMETHODCALLTYPE Clone(IEnumPins** pp) override {
         if (!pp) return E_POINTER;
-        *pp = new EnumPinsImpl(m_pin, m_idx);
-        return S_OK;
+        *pp = new (std::nothrow) EnumPinsImpl(m_pin, m_idx);
+        return *pp ? S_OK : E_OUTOFMEMORY;
     }
 };
 
@@ -796,8 +828,9 @@ public:
     // IBaseFilter
     HRESULT STDMETHODCALLTYPE EnumPins(IEnumPins** ppEnum) override {
         if (!ppEnum) return E_POINTER;
-        *ppEnum = new EnumPinsImpl(m_pin);
-        return S_OK;
+        if (!m_pin) return E_OUTOFMEMORY;
+        *ppEnum = new (std::nothrow) EnumPinsImpl(m_pin);
+        return *ppEnum ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT STDMETHODCALLTYPE FindPin(LPCWSTR Id, IPin** ppPin) override {
         if (!ppPin) return E_POINTER;
@@ -858,7 +891,7 @@ HRESULT STDMETHODCALLTYPE CamBridgePin::SetFormat(AM_MEDIA_TYPE* pmt) {
     if (FAILED(hr)) return hr;
 
     EnterCriticalSection(&m_cs);
-    if (m_reconnectPeer || !m_filter->IsStopped() || m_thread || m_stopping || m_disconnecting) {
+    if (m_reconnectPeer || m_connecting || !m_filter->IsStopped() || m_thread || m_stopping || m_disconnecting) {
         LeaveCriticalSection(&m_cs);
         FreeMediaType(&next);
         return VFW_E_NOT_STOPPED;
@@ -1111,7 +1144,8 @@ STDAPI DllCanUnloadNow() {
 
 STDAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, void** ppv) {
     if (rclsid != CLSID_CamBridgeVCam) return CLASS_E_CLASSNOTAVAILABLE;
-    ClassFactoryImpl* cf = new ClassFactoryImpl();
+    ClassFactoryImpl* cf = new (std::nothrow) ClassFactoryImpl();
+    if (!cf) return E_OUTOFMEMORY;
     HRESULT hr = cf->QueryInterface(riid, ppv);
     cf->Release();
     return hr;

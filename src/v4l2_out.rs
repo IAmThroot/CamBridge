@@ -59,7 +59,7 @@ mod imp {
     use v4l::video::Output;
     use v4l::Device;
 
-    use super::{modprobe_options, SetupReport};
+    use super::{modprobe_options, video_nr, SetupReport};
 
     #[derive(Debug, Error)]
     pub enum V4l2Error {
@@ -218,7 +218,12 @@ mod imp {
                     .then(|| format!("/dev/{}", entry.file_name().to_string_lossy()))
             })
             .collect();
-        found.sort();
+        // Numeric sort on the video number: lexicographic order would pick
+        // /dev/video10 ahead of /dev/video2.
+        found.sort_by(|a, b| {
+            let num = |p: &String| video_nr(p).parse::<u64>().unwrap_or(u64::MAX);
+            num(a).cmp(&num(b)).then_with(|| a.cmp(b))
+        });
         found.into_iter().next()
     }
 
@@ -778,6 +783,18 @@ mod imp {
             is_registered(&dll_path),
             "DirectShow registration did not match the installed camera DLL"
         );
+        // Best-effort cleanup: hash-named DLLs from previous versions (and
+        // temp files from interrupted setups) otherwise accumulate forever.
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let stale = (name.starts_with("cambridge_vcam_v3-") && name.ends_with(".dll"))
+                    || name.starts_with("cambridge_vcam_v3.tmp-");
+                if stale && entry.path() != dll_path {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
         Ok(SetupReport {
             message: "DirectShow virtual camera registered. Restart Discord, Teams, or your browser if it was already open.".to_owned(),
             device: Some("CamBridge (DirectShow)".to_owned()),

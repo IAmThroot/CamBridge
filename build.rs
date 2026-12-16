@@ -2,6 +2,8 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/icons/cambridge.ico");
     println!("cargo:rerun-if-changed=windows/cambridge_vcam.cpp");
     println!("cargo:rerun-if-changed=windows/cambridge_vcam.def");
+    println!("cargo:rerun-if-env-changed=CXX");
+    println!("cargo:rerun-if-env-changed=CC");
     if std::env::var_os("CARGO_CFG_WINDOWS").is_some() {
         let mut res = winresource::WindowsResource::new();
         res.set_icon("assets/icons/cambridge.ico");
