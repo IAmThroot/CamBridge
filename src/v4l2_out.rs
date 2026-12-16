@@ -628,9 +628,6 @@ mod imp {
 
     impl V4l2Writer {
         pub fn open(_path: &str, width: u32, height: u32) -> Result<Self, V4l2Error> {
-            if VCAM_DLL.is_empty() {
-                return Err(V4l2Error::Unsupported);
-            }
             if !expected_dll().is_some_and(|path| is_registered(&path)) {
                 return Err(V4l2Error::NotRegistered);
             }
@@ -739,9 +736,6 @@ mod imp {
     }
 
     pub fn setup_module(_device_path: &str, _persist: bool) -> anyhow::Result<SetupReport> {
-        if VCAM_DLL.is_empty() {
-            bail!("DirectShow virtual camera DLL was not bundled in this build");
-        }
         let dll_path = expected_dll().context("cannot determine the local app data directory")?;
         let dir = dll_path
             .parent()

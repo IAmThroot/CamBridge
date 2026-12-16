@@ -129,9 +129,8 @@ impl Drop for InstanceLock {
         extern "system" {
             fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
         }
-        if let InstanceInner::Handle(handle) = &self.inner {
-            unsafe { CloseHandle(*handle) };
-        }
+        let InstanceInner::Handle(handle) = &self.inner;
+        unsafe { CloseHandle(*handle) };
     }
 }
 

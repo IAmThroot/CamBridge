@@ -91,6 +91,8 @@ fn atomic_write(path: &Path, contents: &str, private: bool) -> Result<()> {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
+        #[cfg(not(unix))]
+        let _ = private;
         let mut file = options
             .open(&tmp_path)
             .with_context(|| format!("create {}", tmp_path.display()))?;
