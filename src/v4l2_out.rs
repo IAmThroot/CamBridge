@@ -347,7 +347,7 @@ mod imp {
     use std::io::Write;
     use std::path::PathBuf;
 
-    use anyhow::{bail, Context};
+    use anyhow::Context;
     use thiserror::Error;
 
     use super::SetupReport;
